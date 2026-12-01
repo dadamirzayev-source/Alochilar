@@ -20,7 +20,9 @@ async def _init_conn(conn: asyncpg.Connection) -> None:
 
 async def init() -> None:
     global pool
-    pool = await asyncpg.create_pool(config.database_url, min_size=1, max_size=10, init=_init_conn)
+    # statement_cache_size=0 — чтобы работало и с облачными базами через пулер (Neon и т.п.)
+    pool = await asyncpg.create_pool(config.database_url, min_size=1, max_size=5, init=_init_conn,
+                                     statement_cache_size=0)
     schema = (Path(__file__).resolve().parent.parent / "schema.sql").read_text(encoding="utf-8")
     async with pool.acquire() as conn:
         await conn.execute(schema)
