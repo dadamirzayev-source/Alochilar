@@ -1,0 +1,25 @@
+services:
+  db:
+    image: postgres:16
+    restart: always
+    environment:
+      POSTGRES_USER: ustoz
+      POSTGRES_DB: ustoz
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ustoz_password}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ustoz"]
+      interval: 5s
+      retries: 10
+
+  bot:
+    build: .
+    restart: always
+    env_file: .env
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  pgdata:
