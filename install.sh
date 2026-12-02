@@ -30,7 +30,7 @@ if [ ! -f .env ]; then
   say "Настройка"
   read -rp "Вставьте токен бота от @BotFather: " BOT_TOKEN < /dev/tty
   read -rp "Ваш Telegram ID от @userinfobot (только цифры): " PARENT_ID < /dev/tty
-  DB_PASS="$(tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 24)"
+  DB_PASS="$(head -c 32 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | cut -c1-24)"
   cp .env.example .env
   sed -i "s|^BOT_TOKEN=.*|BOT_TOKEN=${BOT_TOKEN}|" .env
   sed -i "s|^PARENT_WHITELIST=.*|PARENT_WHITELIST=${PARENT_ID}|" .env
