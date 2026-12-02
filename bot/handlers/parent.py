@@ -19,6 +19,11 @@ class TT(StatesGroup):
     waiting = State()
 
 
+class EditKid(StatesGroup):
+    name = State()
+    grade = State()
+
+
 async def _parent(user_tg_id: int):
     user = await db.get_user(user_tg_id)
     return user if user and user["role"] == "parent" else None
@@ -90,7 +95,9 @@ async def list_kids(m: Message, state: FSMContext) -> None:
         others = [p for p in parents if p["id"] != parent["id"]]
         text = (f"🎒 <b>{h(k['name'])}</b>, {k['grade']} класс\n"
                 f"Родители: {h(', '.join(p['name'] for p in parents))}")
-        buttons = [[("🗑 Удалить ребёнка", f"kdel:{k['id']}")]]
+        buttons = [[("✏️ Имя", f"kname:{k['id']}"), ("🎓 Класс", f"kgrade:{k['id']}")],
+                   [("🗓 Расписание", f"ttk:{k['id']}")],
+                   [("🗑 Удалить ребёнка", f"kdel:{k['id']}")]]
         if others:
             buttons.insert(0, [("🔕 Перестать получать его отчёты", f"kunl:{k['id']}")])
         await m.answer(text, reply_markup=inline(buttons))
@@ -258,3 +265,47 @@ async def timetable_save(m: Message, state: FSMContext) -> None:
     await state.clear()
     await m.answer("Сохранено ✅", reply_markup=parent_kb)
     await _show_timetable(m, await db.get_user_by_id(data["kid_id"]))
+
+
+# ---------- редактирование ребёнка ----------
+
+@router.callback_query(F.data.startswith("kname:") | F.data.startswith("kgrade:"))
+async def kid_edit_start(c: CallbackQuery, state: FSMContext) -> None:
+    await c.answer()
+    parent = await _parent(c.from_user.id)
+    action, kid_id = c.data.split(":")
+    if not parent or not await db.is_parent_of(parent["id"], int(kid_id)):
+        return
+    kid = await db.get_user_by_id(int(kid_id))
+    await state.clear()
+    await state.update_data(kid_id=int(kid_id))
+    if action == "kname":
+        await state.set_state(EditKid.name)
+        await c.message.answer(f"Напишите новое имя для <b>{h(kid['name'])}</b>:")
+    else:
+        await state.set_state(EditKid.grade)
+        await c.message.answer(f"В каком классе учится <b>{h(kid['name'])}</b>? Напишите число от 1 до 11 "
+                               f"(сейчас: {kid['grade']}).")
+
+
+@router.message(EditKid.name, F.text)
+async def kid_edit_name(m: Message, state: FSMContext) -> None:
+    name = m.text.strip()[:50]
+    if not name:
+        return
+    kid_id = (await state.get_data())["kid_id"]
+    await db.update_student(kid_id, name=name)
+    await state.clear()
+    await m.answer(f"✅ Имя изменено: <b>{h(name)}</b>", reply_markup=parent_kb)
+
+
+@router.message(EditKid.grade, F.text)
+async def kid_edit_grade(m: Message, state: FSMContext) -> None:
+    t = m.text.strip()
+    if not t.isdigit() or not 1 <= int(t) <= 11:
+        await m.answer("Напишите число от 1 до 11.")
+        return
+    kid_id = (await state.get_data())["kid_id"]
+    await db.update_student(kid_id, grade=int(t))
+    await state.clear()
+    await m.answer(f"✅ Класс изменён: <b>{t}</b>. Вопросы ИИ теперь будут под этот класс.", reply_markup=parent_kb)

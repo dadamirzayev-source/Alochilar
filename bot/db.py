@@ -389,3 +389,10 @@ async def schedule_review(student_id: int, lesson_id: int, today: date) -> None:
            DO UPDATE SET stage = 0, anchor_date = $3, due_date = $4, active = TRUE""",
         student_id, lesson_id, today, today + timedelta(days=REVIEW_INTERVALS[0]),
     )
+
+
+async def update_student(student_id: int, name: str | None = None, grade: int | None = None) -> None:
+    if name is not None:
+        await pool.execute("UPDATE users SET name = $2 WHERE id = $1 AND role = 'student'", student_id, name)
+    if grade is not None:
+        await pool.execute("UPDATE users SET grade = $2 WHERE id = $1 AND role = 'student'", student_id, grade)
