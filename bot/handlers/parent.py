@@ -9,7 +9,7 @@ from aiogram.types import CallbackQuery, InputMediaPhoto, Message
 
 from .. import db, reports
 from ..config import config
-from ..ui import (P_ADD, P_KIDS, P_TIMETABLE, P_TODAY, P_WEEK, RU_DAYS, RU_DAYS_SHORT, answer_long, inline,
+from ..ui import (P_ADD, P_ADD_PARENT, P_KIDS, P_TIMETABLE, P_TODAY, P_WEEK, RU_DAYS, RU_DAYS_SHORT, answer_long, inline,
                   parent_kb, parse_subjects, send_long, today)
 
 router = Router()
@@ -59,15 +59,98 @@ async def add_child(m: Message, state: FSMContext) -> None:
     )
 
 
+@router.message(F.text == P_ADD_PARENT)
+async def add_parent(m: Message, state: FSMContext) -> None:
+    parent = await _parent(m.from_user.id)
+    if not parent:
+        return
+    await state.clear()
+    if not await _kids(m, parent):
+        return
+    code = await db.create_invite(parent["id"], kind="parent")
+    me = await m.bot.me()
+    await m.answer(
+        "Отправьте эту ссылку второму родителю (например, маме или папе):\n"
+        f"https://t.me/{me.username}?start={code}\n\n"
+        "По ней он увидит всех ваших детей: ежедневные и недельные отчёты, уведомления, фото домашки. "
+        "Детей, которых вы добавите позже, он тоже будет видеть.\n\n"
+        "Ссылка одноразовая — отправляйте только тому, кому доверяете.",
+        disable_web_page_preview=True,
+    )
+
+
 @router.message(F.text == P_KIDS)
 async def list_kids(m: Message, state: FSMContext) -> None:
     parent = await _parent(m.from_user.id)
     if not parent:
         return
     await state.clear()
-    kids = await _kids(m, parent)
-    if kids:
-        await m.answer("Подключённые дети:\n" + "\n".join(f"• {h(k['name'])}, {k['grade']} класс" for k in kids))
+    for k in await _kids(m, parent):
+        parents = await db.parents_of(k["id"])
+        others = [p for p in parents if p["id"] != parent["id"]]
+        text = (f"🎒 <b>{h(k['name'])}</b>, {k['grade']} класс\n"
+                f"Родители: {h(', '.join(p['name'] for p in parents))}")
+        buttons = [[("🗑 Удалить ребёнка", f"kdel:{k['id']}")]]
+        if others:
+            buttons.insert(0, [("🔕 Перестать получать его отчёты", f"kunl:{k['id']}")])
+        await m.answer(text, reply_markup=inline(buttons))
+
+
+@router.callback_query(F.data.startswith("kdel:") | F.data.startswith("kunl:"))
+async def kid_action_confirm(c: CallbackQuery) -> None:
+    await c.answer()
+    parent = await _parent(c.from_user.id)
+    action, kid_id = c.data.split(":")
+    if not parent or not await db.is_parent_of(parent["id"], int(kid_id)):
+        return
+    kid = await db.get_user_by_id(int(kid_id))
+    if action == "kdel":
+        text = (f"⚠️ Удалить <b>{h(kid['name'])}</b> из бота?\n\n"
+                "Будут удалены <b>все его данные</b>: отчёты, уроки, домашние задания, фото, оценки, "
+                "расписание. Другие родители тоже перестанут его видеть. <b>Отменить это нельзя.</b>\n\n"
+                "Чтобы снова подключить ребёнка, нужно будет отправить ему новую ссылку — всё начнётся с нуля.")
+        yes = ("🗑 Да, удалить навсегда", f"kdel!:{kid_id}")
+    else:
+        text = (f"Перестать получать отчёты о <b>{h(kid['name'])}</b>?\n"
+                "Данные ребёнка сохранятся, другие родители продолжат получать отчёты.")
+        yes = ("🔕 Да, отключить", f"kunl!:{kid_id}")
+    await c.message.answer(text, reply_markup=inline([[yes], [("Отмена", "kcancel")]]))
+
+
+@router.callback_query(F.data == "kcancel")
+async def kid_action_cancel(c: CallbackQuery) -> None:
+    await c.answer("Отменено")
+    try:
+        await c.message.edit_text(c.message.html_text + "\n\n➡️ Отменено")
+    except Exception:
+        pass
+
+
+@router.callback_query(F.data.startswith("kdel!:") | F.data.startswith("kunl!:"))
+async def kid_action_do(c: CallbackQuery) -> None:
+    await c.answer()
+    parent = await _parent(c.from_user.id)
+    action, kid_id = c.data.split(":")
+    kid_id = int(kid_id)
+    if not parent or not await db.is_parent_of(parent["id"], kid_id):
+        return
+    kid = await db.get_user_by_id(kid_id)
+    if action == "kunl!":
+        await db.unlink(parent["id"], kid_id)
+        await c.message.edit_text(f"🔕 Вы больше не получаете отчёты о {h(kid['name'])}.")
+        return
+    others = [p for p in await db.parents_of(kid_id) if p["id"] != parent["id"]]
+    await db.delete_student(kid_id)
+    await c.message.edit_text(f"🗑 {h(kid['name'])} удалён из бота вместе со всеми данными.")
+    for p in others:
+        try:
+            await c.bot.send_message(p["tg_id"], f"🗑 {h(parent['name'])} удалил(а) {h(kid['name'])} из бота.")
+        except Exception:
+            pass
+    try:
+        await c.bot.send_message(kid["tg_id"], "Siz USTOZ botidan o'chirildingiz. Savollar bo'lsa, ota-onangizga murojaat qiling.")
+    except Exception:
+        pass
 
 
 @router.message(F.text == P_TODAY)

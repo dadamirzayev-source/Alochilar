@@ -37,10 +37,25 @@ async def show_menu(m: Message, user) -> None:
 async def start(m: Message, state: FSMContext, command: CommandObject) -> None:
     await state.clear()
     user = await db.get_user(m.from_user.id)
+    code = (command.args or "").strip().upper()
+    if code and await db.invite_kind(code) == "parent":
+        # второй родитель пришёл по приглашению
+        res = await db.join_as_parent(m.from_user.id, m.from_user.full_name, code)
+        if not res:
+            await m.answer("Это приглашение для родителя, но вы зарегистрированы как ученик.")
+            return
+        parent, inviter, kids = res
+        names = ", ".join(h(k["name"]) for k in kids) or "—"
+        await m.answer(f"Вы подключены как родитель ✅\nТеперь вы видите отчёты: {names}.\n"
+                       "Каждый вечер в 21:00 вам будет приходить отчёт.", reply_markup=parent_kb)
+        try:
+            await m.bot.send_message(inviter["tg_id"], f"👥 {h(parent['name'])} подключился как родитель.")
+        except Exception:
+            pass
+        return
     if user:
         await show_menu(m, user)
         return
-    code = (command.args or "").strip().upper()
     if code and await db.invite_parent(code):
         # пришёл по ссылке-приглашению от родителя
         await state.update_data(code=code)
@@ -60,7 +75,8 @@ async def role_parent(c: CallbackQuery, state: FSMContext) -> None:
     if await db.get_user(c.from_user.id):
         return
     if config.parent_whitelist and c.from_user.id not in config.parent_whitelist:
-        await c.message.answer("Регистрация родителей закрыта. Обратитесь к администратору бота.")
+        await c.message.answer("Регистрация родителей закрыта. Если вас пригласили, откройте ссылку-приглашение "
+                               "от другого родителя.")
         return
     await db.create_user(c.from_user.id, "parent", c.from_user.full_name)
     await c.message.answer(

@@ -51,13 +51,14 @@ async def create_user(tg_id: int, role: str, name: str, grade: int | None = None
     )
 
 
-async def create_invite(parent_id: int) -> str:
+async def create_invite(parent_id: int, kind: str = "student") -> str:
+    """kind: 'student' — приглашение ребёнку, 'parent' — второму родителю."""
     alphabet = string.ascii_uppercase + string.digits
     while True:
         code = "".join(secrets.choice(alphabet) for _ in range(6))
         done = await pool.fetchval(
-            "INSERT INTO invites (code, parent_id) VALUES ($1, $2) ON CONFLICT DO NOTHING RETURNING code",
-            code, parent_id,
+            "INSERT INTO invites (code, parent_id, kind) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING RETURNING code",
+            code, parent_id, kind,
         )
         if done:
             return code
@@ -65,7 +66,14 @@ async def create_invite(parent_id: int) -> str:
 
 async def invite_parent(code: str) -> int | None:
     return await pool.fetchval(
-        "SELECT parent_id FROM invites WHERE code = $1 AND used_by IS NULL", code.strip().upper()
+        "SELECT parent_id FROM invites WHERE code = $1 AND used_by IS NULL AND kind = 'student'",
+        code.strip().upper(),
+    )
+
+
+async def invite_kind(code: str) -> str | None:
+    return await pool.fetchval(
+        "SELECT kind FROM invites WHERE code = $1 AND used_by IS NULL", code.strip().upper()
     )
 
 
@@ -73,7 +81,8 @@ async def register_student(tg_id: int, name: str, grade: int, code: str):
     code = code.strip().upper()
     async with pool.acquire() as conn, conn.transaction():
         parent_id = await conn.fetchval(
-            "SELECT parent_id FROM invites WHERE code = $1 AND used_by IS NULL FOR UPDATE", code
+            "SELECT parent_id FROM invites WHERE code = $1 AND used_by IS NULL AND kind = 'student' FOR UPDATE",
+            code,
         )
         if not parent_id:
             return None
@@ -85,7 +94,67 @@ async def register_student(tg_id: int, name: str, grade: int, code: str):
         await conn.execute(
             "INSERT INTO parent_student (parent_id, student_id) VALUES ($1, $2)", parent_id, student["id"]
         )
+        # второй родитель (у кого есть общий ребёнок с пригласившим) тоже видит нового ребёнка
+        await conn.execute(
+            """INSERT INTO parent_student (parent_id, student_id)
+               SELECT DISTINCT ps2.parent_id, $2 FROM parent_student ps1
+               JOIN parent_student ps2 ON ps2.student_id = ps1.student_id
+               WHERE ps1.parent_id = $1
+               ON CONFLICT DO NOTHING""",
+            parent_id, student["id"],
+        )
         return student
+
+
+async def join_as_parent(tg_id: int, name: str, code: str):
+    """Подключает второго родителя ко всем детям пригласившего.
+    Возвращает (родитель, пригласивший, дети) или None, если код неверный."""
+    code = code.strip().upper()
+    async with pool.acquire() as conn, conn.transaction():
+        inviter_id = await conn.fetchval(
+            "SELECT parent_id FROM invites WHERE code = $1 AND used_by IS NULL AND kind = 'parent' FOR UPDATE",
+            code,
+        )
+        if not inviter_id:
+            return None
+        user = await conn.fetchrow("SELECT * FROM users WHERE tg_id = $1", tg_id)
+        if user and user["role"] != "parent":
+            return None
+        if not user:
+            user = await conn.fetchrow(
+                "INSERT INTO users (tg_id, role, name) VALUES ($1, 'parent', $2) RETURNING *", tg_id, name
+            )
+        await conn.execute(
+            """INSERT INTO parent_student (parent_id, student_id)
+               SELECT $1, student_id FROM parent_student WHERE parent_id = $2
+               ON CONFLICT DO NOTHING""",
+            user["id"], inviter_id,
+        )
+        await conn.execute("UPDATE invites SET used_by = $1 WHERE code = $2", user["id"], code)
+        inviter = await conn.fetchrow("SELECT * FROM users WHERE id = $1", inviter_id)
+        kids = await conn.fetch(
+            """SELECT u.* FROM users u JOIN parent_student ps ON ps.student_id = u.id
+               WHERE ps.parent_id = $1 ORDER BY u.name""", user["id"],
+        )
+        return user, inviter, kids
+
+
+async def parents_of(student_id: int):
+    return await pool.fetch(
+        """SELECT u.* FROM users u JOIN parent_student ps ON ps.parent_id = u.id
+           WHERE ps.student_id = $1 ORDER BY u.name""",
+        student_id,
+    )
+
+
+async def unlink(parent_id: int, student_id: int) -> None:
+    await pool.execute("DELETE FROM parent_student WHERE parent_id = $1 AND student_id = $2", parent_id, student_id)
+
+
+async def delete_student(student_id: int) -> None:
+    """Удаляет ребёнка и все его данные (отчёты, уроки, домашку, ответы) — необратимо."""
+    await pool.execute("DELETE FROM invites WHERE used_by = $1", student_id)
+    await pool.execute("DELETE FROM users WHERE id = $1 AND role = 'student'", student_id)
 
 
 async def children(parent_id: int):

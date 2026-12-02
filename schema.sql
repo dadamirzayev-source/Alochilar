@@ -121,3 +121,6 @@ CREATE TABLE IF NOT EXISTS quiz_answers (
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS quiz_answers_student_time ON quiz_answers (student_id, created_at);
+
+-- ===== Приглашения второго родителя =====
+ALTER TABLE invites ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'student';

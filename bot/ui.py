@@ -25,6 +25,7 @@ P_WEEK = "📈 Недельная аналитика"
 P_TIMETABLE = "🗓 Расписание"
 P_ADD = "➕ Добавить ребёнка"
 P_KIDS = "👦 Мои дети"
+P_ADD_PARENT = "👥 Добавить родителя"
 
 RU_DAYS = ["Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота", "Воскресенье"]
 RU_DAYS_SHORT = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
@@ -35,7 +36,7 @@ def _kb(rows: list[list[str]]) -> ReplyKeyboardMarkup:
 
 
 student_kb = _kb([[S_REPORT], [S_HOMEWORK, S_REVIEW]] + ([[S_TUTOR]] if config.ai_enabled else []))
-parent_kb = _kb([[P_TODAY, P_WEEK], [P_TIMETABLE], [P_ADD, P_KIDS]])
+parent_kb = _kb([[P_TODAY, P_WEEK], [P_TIMETABLE, P_KIDS], [P_ADD, P_ADD_PARENT]])
 cancel_kb = _kb([[S_CANCEL]])
 topic_kb = _kb([[S_NO_LESSON], [S_CANCEL]])
 collect_kb = _kb([[S_DONE], [S_CANCEL]])
