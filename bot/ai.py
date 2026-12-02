@@ -76,10 +76,25 @@ def _score(v) -> int:
 # ---------------- голос ----------------
 
 async def transcribe(audio: bytes) -> str:
-    resp = await client().audio.transcriptions.create(
-        model=config.transcribe_model, file=("voice.ogg", audio), language="uz"
-    )
-    return (resp.text or "").strip()
+    """Распознаёт голосовое Telegram (OGG/Opus). Пробует несколько вариантов, пока не получится."""
+    attempts = [(config.transcribe_model, "uz"), (config.transcribe_model, None)]
+    if config.transcribe_model != "whisper-1":
+        attempts += [("whisper-1", "uz"), ("whisper-1", None)]
+    last: Exception | None = None
+    for model, lang in attempts:
+        try:
+            kw = {"language": lang} if lang else {}
+            resp = await client().audio.transcriptions.create(
+                model=model, file=("voice.ogg", audio, "audio/ogg"), **kw
+            )
+            text = (getattr(resp, "text", "") or "").strip()
+            if text:
+                return text
+            log.warning("Пустое распознавание: модель %s, язык %s", model, lang)
+        except Exception as e:  # noqa: BLE001 — пробуем следующий вариант
+            last = e
+            log.warning("Распознавание не удалось (модель %s, язык %s): %s", model, lang, e)
+    raise last or RuntimeError("Голос не распознан")
 
 
 # ---------------- проверка домашки ----------------
