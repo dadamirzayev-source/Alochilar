@@ -33,6 +33,7 @@ class Config:
     openai_api_key: str           # пусто — бот работает без ИИ
     ai_model: str
     transcribe_model: str
+    questions_per_topic: int
 
     @property
     def ai_enabled(self) -> bool:
@@ -56,6 +57,7 @@ def load_config() -> Config:
         openai_api_key=env.get("OPENAI_API_KEY", "").strip(),
         ai_model=env.get("AI_MODEL") or "gpt-5.4-mini",
         transcribe_model=env.get("TRANSCRIBE_MODEL") or "gpt-4o-mini-transcribe",
+        questions_per_topic=int(env.get("QUESTIONS_PER_TOPIC") or 3),
     )
 
 

@@ -128,26 +128,43 @@ async def check_homework(subject: str, description: str, images: list[bytes]) ->
 
 QUIZ = BASE + """
 
-Ученик {grade}-го класса написал, какие темы прошёл сегодня. Для каждой темы составь ОДИН вопрос,
-который проверяет понимание (не просто «что такое…», а «объясни / приведи пример / почему»).
-Вопрос должен быть понятен без учебника и подходить по возрасту. Если тема написана неясно —
-задай вопрос по самой вероятной трактовке.
+Ученик {grade}-го класса написал, какие темы прошёл сегодня. Для КАЖДОЙ темы составь РОВНО {per_topic}
+вопроса разного уровня, чтобы понять реальный уровень знаний:
+1. level = "basic" — знает ли главное правило, определение или факт темы;
+2. level = "understanding" — понимает ли суть: «почему так?», «объясни своими словами», «приведи свой пример»;
+3. level = "practice" — может ли применить: небольшая задача или упражнение, которое решается в уме
+   или на листке за 1–3 минуты (ответ — число, слово, предложение или короткое решение).
+Вопросы должны быть понятны без учебника, подходить по возрасту и не повторять друг друга.
+Если тема написана неясно — задавай вопросы по самой вероятной трактовке.
 
-Верни строго JSON: {{"questions": [{{"lesson_id": 1, "question": "на узбекском", "expected": "по-русски: суть правильного ответа"}}]}}"""
+Верни строго JSON:
+{{"questions": [{{"lesson_id": 1, "level": "basic", "question": "на узбекском",
+  "expected": "по-русски: правильный ответ и критерии оценки"}}]}}"""
+
+LEVEL_UZ = {"basic": "Asosiy", "understanding": "Tushunish", "practice": "Amaliy"}
 
 
 async def make_quiz(lessons: list[dict], grade: int | None) -> list[dict]:
-    data = await _json(QUIZ.format(grade=grade or "?"), json.dumps(lessons, ensure_ascii=False))
-    valid = {ls["lesson_id"] for ls in lessons}
-    out = []
+    per_topic = config.questions_per_topic
+    data = await _json(QUIZ.format(grade=grade or "?", per_topic=per_topic), json.dumps(lessons, ensure_ascii=False))
+    valid = {ls["lesson_id"]: ls for ls in lessons}
+    by_lesson: dict[int, list[dict]] = {lid: [] for lid in valid}
     for q in data.get("questions", []):
         try:
             lid = int(q.get("lesson_id"))
         except (TypeError, ValueError):
             continue
-        if lid in valid and q.get("question"):
-            out.append({"lesson_id": lid, "question": str(q["question"]), "expected": str(q.get("expected", ""))})
-    return out[:5]
+        if lid in valid and q.get("question") and len(by_lesson[lid]) < per_topic:
+            by_lesson[lid].append({
+                "lesson_id": lid,
+                "subject": valid[lid]["subject"],
+                "topic": valid[lid]["topic"],
+                "level": str(q.get("level", "")),
+                "question": str(q["question"]),
+                "expected": str(q.get("expected", "")),
+            })
+    # по порядку тем: сначала все вопросы первой темы, потом второй и т.д.
+    return [q for lid in valid for q in by_lesson[lid]]
 
 
 GRADE = BASE + """

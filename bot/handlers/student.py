@@ -357,15 +357,20 @@ async def _start_quiz(m: Message, state: FSMContext, student, lessons: list[dict
         return
     await state.set_state(Quiz.answering)
     await state.update_data(questions=questions, i=0, scores=[])
-    await m.answer("Javobni yoz yoki ovozli xabar yubor. Kitobga qarama — o'zing javob ber 💪",
-                   reply_markup=stop_kb)
+    await m.answer(f"Jami {len(questions)} ta savol: har bir mavzu bo'yicha {config.questions_per_topic} ta "
+                   "(asosiy, tushunish, amaliy).\nJavobni yoz yoki ovozli xabar yubor. "
+                   "Kitobga qarama — o'zing javob ber 💪", reply_markup=stop_kb)
     await _ask_quiz(m, state)
 
 
 async def _ask_quiz(m: Message, state: FSMContext) -> None:
     data = await state.get_data()
     q = data["questions"][data["i"]]
-    await m.answer(f"❓ <b>{data['i'] + 1}/{len(data['questions'])}</b>\n\n{h(q['question'])}")
+    level = ai.LEVEL_UZ.get(q.get("level", ""), "")
+    head = f"❓ <b>{data['i'] + 1}/{len(data['questions'])}</b>" + (f" · {level}" if level else "")
+    if q.get("subject"):
+        head += f"\n📘 {h(q['subject'])}: {h(q.get('topic') or '')}"
+    await m.answer(f"{head}\n\n{h(q['question'])}")
 
 
 @router.message(Quiz.answering, F.text | F.voice)
