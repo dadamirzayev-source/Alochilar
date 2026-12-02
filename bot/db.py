@@ -1,4 +1,5 @@
 """Доступ к PostgreSQL через asyncpg."""
+import json
 import secrets
 import string
 from datetime import date, timedelta
@@ -15,6 +16,7 @@ LOW_UNDERSTANDING = 3             # самооценка 3 и ниже → те�
 
 
 async def _init_conn(conn: asyncpg.Connection) -> None:
+    await conn.set_type_codec("jsonb", encoder=json.dumps, decoder=json.loads, schema="pg_catalog")
     await conn.execute(f"SET TIME ZONE '{config.tz.key}'")
 
 
@@ -155,9 +157,10 @@ async def get_report(student_id: int, d: date):
 
 
 async def save_report(student_id: int, d: date, lessons: list[dict], day_off: bool = False,
-                      voice_file_id: str | None = None, voice_index: int | None = None) -> int | None:
+                      voice_file_id: str | None = None,
+                      voice_index: int | None = None) -> tuple[int, list[int]] | None:
     """Сохраняет отчёт целиком. lessons: [{subject, topic, understanding, cancelled, hw, due}].
-    Возвращает None, если отчёт за этот день уже есть."""
+    Возвращает (id отчёта, id уроков по порядку) или None, если отчёт за этот день уже есть."""
     async with pool.acquire() as conn, conn.transaction():
         report_id = await conn.fetchval(
             """INSERT INTO daily_reports (student_id, report_date, day_off, voice_file_id)
@@ -166,6 +169,7 @@ async def save_report(student_id: int, d: date, lessons: list[dict], day_off: bo
         )
         if not report_id:
             return None
+        lesson_ids: list[int] = []
         for i, ls in enumerate(lessons):
             lesson_id = await conn.fetchval(
                 """INSERT INTO lessons (report_id, student_id, lesson_date, subject, topic, understanding, cancelled)
@@ -173,6 +177,7 @@ async def save_report(student_id: int, d: date, lessons: list[dict], day_off: bo
                 report_id, student_id, d, ls["subject"], ls.get("topic"), ls.get("understanding"),
                 ls.get("cancelled", False),
             )
+            lesson_ids.append(lesson_id)
             if i == voice_index:
                 await conn.execute("UPDATE daily_reports SET voice_lesson_id = $1 WHERE id = $2", lesson_id, report_id)
             if ls.get("hw"):
@@ -187,7 +192,7 @@ async def save_report(student_id: int, d: date, lessons: list[dict], day_off: bo
                        VALUES ($1, $2, 0, $3, $4) ON CONFLICT DO NOTHING""",
                     student_id, lesson_id, d, d + timedelta(days=REVIEW_INTERVALS[0]),
                 )
-        return report_id
+        return report_id, lesson_ids
 
 
 # ---------- домашние задания ----------
@@ -279,3 +284,39 @@ async def log_alert_once(student_id: int, kind: str, key: str) -> bool:
         student_id, kind, key,
     )
     return bool(res)
+
+
+# ---------- ИИ-учитель ----------
+
+async def save_voice_grade(report_id: int, score: int, feedback: str) -> None:
+    await pool.execute(
+        "UPDATE daily_reports SET voice_score = $2, voice_feedback = $3 WHERE id = $1", report_id, score, feedback
+    )
+
+
+async def save_homework_ai(hw_id: int, score: int, result: dict) -> None:
+    await pool.execute("UPDATE homework SET ai_score = $2, ai_result = $3 WHERE id = $1", hw_id, score, result)
+
+
+async def save_explain_score(hw_id: int, score: int) -> None:
+    await pool.execute("UPDATE homework SET explain_score = $2 WHERE id = $1", hw_id, score)
+
+
+async def add_quiz_answer(student_id: int, lesson_id: int | None, question: str, answer: str, score: int,
+                          feedback: str, error_ru: str | None) -> None:
+    await pool.execute(
+        """INSERT INTO quiz_answers (student_id, lesson_id, question, answer, score, feedback, error_ru)
+           VALUES ($1, $2, $3, $4, $5, $6, $7)""",
+        student_id, lesson_id, question, answer, score, feedback, error_ru or None,
+    )
+
+
+async def schedule_review(student_id: int, lesson_id: int, today: date) -> None:
+    """Тема, на вопросы по которой ребёнок ответил плохо, — в повторение (с начала цикла)."""
+    await pool.execute(
+        """INSERT INTO reviews (student_id, lesson_id, stage, anchor_date, due_date, active)
+           VALUES ($1, $2, 0, $3, $4, TRUE)
+           ON CONFLICT (student_id, lesson_id)
+           DO UPDATE SET stage = 0, anchor_date = $3, due_date = $4, active = TRUE""",
+        student_id, lesson_id, today, today + timedelta(days=REVIEW_INTERVALS[0]),
+    )

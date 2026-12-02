@@ -1,5 +1,6 @@
-"""Сценарии ученика (узбекский): ежедневный отчёт, сдача домашки, повторение."""
+"""Сценарии ученика (узбекский): ежедневный отчёт, сдача домашки, повторение и ИИ-учитель."""
 import asyncio
+import logging
 from collections import defaultdict
 from html import escape as h
 
@@ -9,11 +10,13 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Message, ReactionTypeEmoji
 
-from .. import db
-from ..ui import (S_CANCEL, S_DONE, S_HOMEWORK, S_NO_LESSON, S_REPORT, S_REVIEW, S_SKIP, cancel_kb,
-                  collect_kb, inline, parent_kb, parse_subjects, rating_kb, skip_kb, student_kb, today,
-                  topic_kb)
+from .. import ai, db
+from ..config import config
+from ..ui import (S_CANCEL, S_DONE, S_HOMEWORK, S_NO_LESSON, S_REPORT, S_REVIEW, S_SKIP, S_STOP, S_TUTOR,
+                  cancel_kb, collect_kb, download, inline, parent_kb, parse_subjects, rating_kb, skip_kb,
+                  stop_kb, student_kb, today, topic_kb)
 
+log = logging.getLogger(__name__)
 router = Router()
 _locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
 
@@ -33,6 +36,15 @@ class Report(StatesGroup):
 class HW(StatesGroup):
     collecting = State()
     status = State()
+    explaining = State()
+
+
+class Quiz(StatesGroup):
+    answering = State()
+
+
+class Tutor(StatesGroup):
+    chatting = State()
 
 
 class Review(StatesGroup):
@@ -50,6 +62,22 @@ async def _student(m: Message):
 
 async def _menu(m: Message, text: str = "Yana nima qilamiz?") -> None:
     await m.answer(text, reply_markup=student_kb)
+
+
+async def _answer_text(m: Message) -> str | None:
+    """Текст сообщения или распознанный голос. None — не удалось распознать."""
+    if m.voice:
+        if not config.ai_enabled:
+            return None
+        await m.bot.send_chat_action(m.chat.id, "typing")
+        try:
+            text = await ai.transcribe(await download(m.bot, m.voice.file_id))
+        except Exception:
+            log.exception("Не удалось распознать голос")
+            return None
+        await m.answer(f"🎤 <i>{h(text)}</i>")
+        return text
+    return m.text or m.caption or ""
 
 
 async def _mark_choice(c: CallbackQuery, choice: str) -> None:
@@ -124,7 +152,18 @@ async def review_start(m: Message, state: FSMContext) -> None:
     await _ask_review(m, state)
 
 
-@router.message(StateFilter(Report, HW, Review), F.text == S_CANCEL)
+@router.message(F.text == S_TUTOR)
+async def tutor_start(m: Message, state: FSMContext) -> None:
+    if not await _student(m) or not config.ai_enabled:
+        return
+    await state.clear()
+    await state.set_state(Tutor.chatting)
+    await state.update_data(history=[])
+    await m.answer("🙋 Qaysi mavzuni tushunmading? Yoz, ovozli xabar yubor yoki darslik rasmini yubor.\n"
+                   "Tugatganda «❌ Tugatish» ni bos.", reply_markup=stop_kb)
+
+
+@router.message(StateFilter(Report, HW, Review, Quiz, Tutor), F.text.in_({S_CANCEL, S_STOP}))
 async def cancel(m: Message, state: FSMContext) -> None:
     await state.clear()
     await _menu(m, "Bekor qilindi.")
@@ -265,11 +304,12 @@ async def _finish_report(m: Message, state: FSMContext, voice_id: str | None) ->
     for ls in lessons:
         if ls.get("hw"):
             ls["due"] = await db.next_lesson_date(student["id"], ls["subject"], d)
-    report_id = await db.save_report(student["id"], d, lessons, voice_file_id=voice_id,
-                                     voice_index=data.get("voice_index") if voice_id else None)
-    if not report_id:
+    voice_index = data.get("voice_index") if voice_id else None
+    saved = await db.save_report(student["id"], d, lessons, voice_file_id=voice_id, voice_index=voice_index)
+    if not saved:
         await _menu(m, "Bugungi hisobot allaqachon saqlangan ✅")
         return
+    report_id, lesson_ids = saved
     low = [ls for ls in lessons if not ls.get("cancelled") and ls["understanding"] <= db.LOW_UNDERSTANDING]
     hw_n = sum(1 for ls in lessons if ls.get("hw"))
     text = "✅ <b>Hisobot qabul qilindi! Rahmat</b> 👏"
@@ -278,7 +318,92 @@ async def _finish_report(m: Message, state: FSMContext, voice_id: str | None) ->
                  + "\n".join(f"• {h(ls['subject'])}: {h(ls['topic'])}" for ls in low))
     if hw_n:
         text += f"\n\n📚 Uy vazifalari: {hw_n} ta. Bajargach, «📚 Uy vazifasi» orqali rasmini yubor."
-    await _menu(m, text)
+    if not config.ai_enabled:
+        await _menu(m, text)
+        return
+    await m.answer(text)
+
+    # --- ИИ: оценка голосового объяснения ---
+    if voice_id and voice_index is not None:
+        ls = lessons[voice_index]
+        try:
+            await m.bot.send_chat_action(m.chat.id, "typing")
+            transcript = await ai.transcribe(await download(m.bot, voice_id))
+            g = await ai.grade_explanation(ls["subject"], ls["topic"], transcript)
+            await db.save_voice_grade(report_id, g["score"], g.get("summary_ru", ""))
+            await m.answer(f"🎤 Tushuntirishing: <b>{g['score']}/100</b>\n{h(g.get('feedback_uz', ''))}")
+        except Exception:
+            log.exception("Не удалось оценить голосовое объяснение")
+
+    # --- ИИ: вопросы по темам дня ---
+    real = [{"lesson_id": lid, "subject": ls["subject"], "topic": ls["topic"]}
+            for lid, ls in zip(lesson_ids, lessons) if not ls.get("cancelled")]
+    if real:
+        await _start_quiz(m, state, student, real)
+    else:
+        await _menu(m)
+
+
+async def _start_quiz(m: Message, state: FSMContext, student, lessons: list[dict]) -> None:
+    await m.answer("🧠 Endi bugungi mavzulardan bir nechta savol. Tayyorlayapman…")
+    await m.bot.send_chat_action(m.chat.id, "typing")
+    try:
+        questions = await ai.make_quiz(lessons, student["grade"])
+    except Exception:
+        log.exception("Не удалось составить вопросы")
+        questions = []
+    if not questions:
+        await _menu(m)
+        return
+    await state.set_state(Quiz.answering)
+    await state.update_data(questions=questions, i=0, scores=[])
+    await m.answer("Javobni yoz yoki ovozli xabar yubor. Kitobga qarama — o'zing javob ber 💪",
+                   reply_markup=stop_kb)
+    await _ask_quiz(m, state)
+
+
+async def _ask_quiz(m: Message, state: FSMContext) -> None:
+    data = await state.get_data()
+    q = data["questions"][data["i"]]
+    await m.answer(f"❓ <b>{data['i'] + 1}/{len(data['questions'])}</b>\n\n{h(q['question'])}")
+
+
+@router.message(Quiz.answering, F.text | F.voice)
+async def quiz_answer(m: Message, state: FSMContext) -> None:
+    answer = await _answer_text(m)
+    if not answer:
+        await m.answer("Tushunmadim 😕 Javobni yozib yubor.")
+        return
+    data = await state.get_data()
+    q = data["questions"][data["i"]]
+    await m.bot.send_chat_action(m.chat.id, "typing")
+    try:
+        g = await ai.grade_answer(q["question"], q["expected"], answer)
+    except Exception:
+        log.exception("Не удалось оценить ответ")
+        await m.answer("Hozir tekshira olmadim, keyingi savolga o'tamiz.")
+        g = None
+    if g:
+        student = await db.get_user(m.from_user.id)
+        await db.add_quiz_answer(student["id"], q["lesson_id"], q["question"], answer, g["score"],
+                                 g.get("feedback_uz", ""), g.get("error_ru"))
+        if g["score"] < 60:
+            await db.schedule_review(student["id"], q["lesson_id"], today())
+        await m.answer(f"{'✅' if g['score'] >= 60 else '❌'} <b>{g['score']}/100</b>\n{h(g.get('feedback_uz', ''))}")
+    scores = data["scores"] + ([g["score"]] if g else [])
+    i = data["i"] + 1
+    await state.update_data(i=i, scores=scores)
+    if i < len(data["questions"]):
+        await _ask_quiz(m, state)
+        return
+    await state.clear()
+    if scores:
+        avg = round(sum(scores) / len(scores))
+        await _menu(m, f"🏁 <b>Natija: {avg}/100</b>\n"
+                       + ("Ajoyib! 👏" if avg >= 80 else "Yaxshi, lekin ba'zi joylarni takrorlaymiz." if avg >= 60
+                          else "Bu mavzular hali qiyin. «🙋 Tushunmadim» orqali birga tushunib olamiz."))
+    else:
+        await _menu(m)
 
 
 # ================= сдача домашки =================
@@ -340,10 +465,82 @@ async def homework_status(c: CallbackQuery, state: FSMContext) -> None:
     status = c.data.split(":")[1]
     await _mark_choice(c, "To'liq" if status == "done" else "Qisman")
     data = await state.get_data()
-    await db.submit_homework(data["hw_id"], status, data.get("photos", []), data.get("voices", []))
+    photos = data.get("photos", [])
+    await db.submit_homework(data["hw_id"], status, photos, data.get("voices", []))
     await state.clear()
-    await _menu(c.message, "Vazifa qabul qilindi ✅ Barakalla!" if status == "done"
-                else "Qabul qilindi 🟡 Qolganini tugatgach, yana yubor.")
+    done_text = ("Vazifa qabul qilindi ✅ Barakalla!" if status == "done"
+                 else "Qabul qilindi 🟡 Qolganini tugatgach, yana yubor.")
+    if not (config.ai_enabled and photos):
+        await _menu(c.message, done_text)
+        return
+    await c.message.answer(done_text + "\n\n⏳ Endi vazifangni tekshiraman…")
+    await c.bot.send_chat_action(c.message.chat.id, "typing")
+    hw = await db.get_homework(data["hw_id"])
+    try:
+        images = [await download(c.bot, f) for f in photos[:6]]
+        res = await ai.check_homework(hw["subject"], hw["description"], images)
+    except Exception:
+        log.exception("Не удалось проверить домашку")
+        await _menu(c.message, "Hozir tekshira olmadim, lekin vazifa saqlandi ✅")
+        return
+    await db.save_homework_ai(hw["id"], res["score"], res)
+    lines = [f"{'✅' if res['score'] >= 80 else '🟡'} <b>Tekshiruv: {res['score']}/100</b>"]
+    if res.get("summary_uz"):
+        lines.append(h(res["summary_uz"]))
+    for e in (res.get("errors") or [])[:6]:
+        lines.append(f"❗ <b>{h(str(e.get('where', '')))}</b>: {h(str(e.get('issue_uz', '')))}\n"
+                     f"💡 {h(str(e.get('hint_uz', '')))}")
+    if res.get("errors"):
+        lines.append("Xatolarni o'zing tuzat va qayta yubor 💪")
+    await c.message.answer("\n\n".join(lines))
+    if res.get("explain_question_uz"):
+        await state.set_state(HW.explaining)
+        await state.update_data(hw_id=hw["id"], q=res["explain_question_uz"], expected=res.get("explain_expected", ""))
+        await c.message.answer(f"🎤 {h(res['explain_question_uz'])}\n\nYozib yoki ovozli xabar bilan javob ber.",
+                               reply_markup=stop_kb)
+    else:
+        await _menu(c.message)
+
+
+@router.message(HW.explaining, F.text | F.voice)
+async def homework_explain(m: Message, state: FSMContext) -> None:
+    answer = await _answer_text(m)
+    if not answer:
+        await m.answer("Tushunmadim 😕 Javobni yozib yubor.")
+        return
+    data = await state.get_data()
+    await state.clear()
+    try:
+        g = await ai.grade_answer(data["q"], data["expected"], answer)
+    except Exception:
+        log.exception("Не удалось оценить объяснение домашки")
+        await _menu(m, "Rahmat! Javobing saqlandi.")
+        return
+    await db.save_explain_score(data["hw_id"], g["score"])
+    await _menu(m, f"{'✅' if g['score'] >= 60 else '❌'} <b>{g['score']}/100</b>\n{h(g.get('feedback_uz', ''))}")
+
+
+# ================= репетитор =================
+
+@router.message(Tutor.chatting, F.text | F.voice | F.photo)
+async def tutor_chat(m: Message, state: FSMContext) -> None:
+    text = await _answer_text(m)
+    if text is None:
+        await m.answer("Tushunmadim 😕 Yozib yubor.")
+        return
+    images = [await download(m.bot, m.photo[-1].file_id)] if m.photo else []
+    await m.bot.send_chat_action(m.chat.id, "typing")
+    history = (await state.get_data()).get("history", [])
+    try:
+        reply = await ai.tutor_reply(history, text, images)
+    except Exception:
+        log.exception("Ошибка репетитора")
+        await m.answer("Hozir javob bera olmadim, birozdan keyin qayta urinib ko'r.")
+        return
+    history += [{"role": "user", "content": ("[rasm] " if images else "") + text},
+                {"role": "assistant", "content": reply}]
+    await state.update_data(history=history[-12:])
+    await m.answer(h(reply))
 
 
 # ================= повторение =================

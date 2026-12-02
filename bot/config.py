@@ -30,6 +30,13 @@ class Config:
     daily_report_at: time
     weekly_report_day: str
     weekly_report_at: time
+    openai_api_key: str           # пусто — бот работает без ИИ
+    ai_model: str
+    transcribe_model: str
+
+    @property
+    def ai_enabled(self) -> bool:
+        return bool(self.openai_api_key)
 
 
 def load_config() -> Config:
@@ -46,6 +53,9 @@ def load_config() -> Config:
         daily_report_at=_time(env.get("DAILY_REPORT_AT", "21:00")),
         weekly_report_day=env.get("WEEKLY_REPORT_DAY", "sun"),
         weekly_report_at=_time(env.get("WEEKLY_REPORT_AT", "20:00")),
+        openai_api_key=env.get("OPENAI_API_KEY", "").strip(),
+        ai_model=env.get("AI_MODEL") or "gpt-5.4-mini",
+        transcribe_model=env.get("TRANSCRIBE_MODEL") or "gpt-4o-mini-transcribe",
     )
 
 

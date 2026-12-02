@@ -2,8 +2,12 @@
 from datetime import date, timedelta
 from html import escape as h
 
-from . import db
+import logging
+
+from . import ai, db
 from .config import config
+
+log = logging.getLogger(__name__)
 
 MONTHS = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа",
           "сентября", "октября", "ноября", "декабря"]
@@ -72,12 +76,17 @@ async def build_daily(student, d: date) -> tuple[str, bool]:
     else:
         lines.append(f"✅ Отчёт отправлен в {report['submitted_at'].astimezone(config.tz):%H:%M}")
         lessons = await db.pool.fetch("SELECT * FROM lessons WHERE report_id = $1 ORDER BY id", report["id"])
-        lines += ["", "📚 <b>Уроки и самооценка понимания</b>"]
+        quiz = {r["lesson_id"]: r["avg"] for r in await db.pool.fetch(
+            """SELECT lesson_id, round(avg(score)) AS avg FROM quiz_answers
+               WHERE lesson_id = ANY($1::bigint[]) GROUP BY lesson_id""", [ls["id"] for ls in lessons])}
+        lines += ["", "📚 <b>Уроки</b>" + (" (самооценка · проверка ИИ)" if quiz else " и самооценка понимания")]
         for ls in lessons:
             if ls["cancelled"]:
                 lines.append(f"• {h(ls['subject'])} — урока не было")
             else:
-                lines.append(f"• {h(ls['subject'])} — {h(ls['topic'] or '')} · {stars(ls['understanding'])}")
+                q = quiz.get(ls["id"])
+                ai_part = f" · ИИ {q}/100" + (" ⚠️" if q < 60 else "") if q is not None else ""
+                lines.append(f"• {h(ls['subject'])} — {h(ls['topic'] or '')} · {stars(ls['understanding'])}{ai_part}")
 
     hw = await db.pool.fetch(
         """SELECT * FROM homework WHERE student_id = $1 AND (
@@ -99,12 +108,21 @@ async def build_daily(student, d: date) -> tuple[str, bool]:
                 st = "❌ не сдано в срок"
             else:
                 st = f"⏳ сдать до {ru_date(r['due_date'])}"
+            if r["ai_score"] is not None:
+                st += f"; проверка ИИ {r['ai_score']}/100"
+            if r["explain_score"] is not None:
+                st += f"; объяснил решение {r['explain_score']}/100"
+                if r["explain_score"] < 50:
+                    st += " ⚠️ возможно, решал не сам"
             lines.append(f"• {h(r['subject'])}: {h(r['description'][:80])} — {st}")
 
     voice_lesson = None
     if report and report["voice_file_id"] and report["voice_lesson_id"]:
         voice_lesson = await db.get_lesson(report["voice_lesson_id"])
         lines += ["", f"🎤 Объяснил голосом тему «{h(voice_lesson['topic'] or '')}» ({h(voice_lesson['subject'])}) 📎"]
+        if report["voice_score"] is not None:
+            lines.append(f"   ИИ оценил понимание: <b>{report['voice_score']}/100</b>"
+                         + (f" — {h(report['voice_feedback'])}" if report["voice_feedback"] else ""))
     elif report and not report["day_off"]:
         lines += ["", "🎤 Голосовое объяснение пропустил"]
 
@@ -120,6 +138,22 @@ async def build_daily(student, d: date) -> tuple[str, bool]:
     if pending:
         lines.append(f"🔁 Ждут повторения: {pending}")
 
+    qa = await db.pool.fetchrow(
+        """SELECT count(*) AS n, round(avg(score)) AS avg FROM quiz_answers
+           WHERE student_id = $1 AND created_at::date = $2""", sid, d,
+    )
+    q_errors = [r["error_ru"] for r in await db.pool.fetch(
+        """SELECT DISTINCT error_ru FROM quiz_answers WHERE student_id = $1 AND created_at::date = $2
+           AND score < 60 AND error_ru IS NOT NULL LIMIT 5""", sid, d)]
+    hw_errors = []
+    for r in hw:
+        if r["ai_result"] and r["done_at"] and r["done_at"].astimezone(config.tz).date() == d:
+            hw_errors += [f"{r['subject']} (ДЗ): {e}" for e in (r["ai_result"].get("errors_ru") or [])[:3]]
+    if qa["n"]:
+        lines += ["", f"🧠 <b>Вопросы ИИ по темам:</b> {qa['n']} ответов, средний балл {qa['avg']}/100"]
+    if q_errors or hw_errors:
+        lines += ["", "❗ <b>Ошибки</b>"] + [f"• {h(e)}" for e in (q_errors + hw_errors)[:8]]
+
     warnings = []
     for s in await repeated_low(sid, d):
         warnings.append(f"{h(s)}: не понимает тему второй урок подряд — стоит поговорить или обратиться к учителю")
@@ -132,6 +166,17 @@ async def build_daily(student, d: date) -> tuple[str, bool]:
     disc = await discipline(sid, d - timedelta(days=6), d)
     if disc is not None:
         lines += ["", f"📊 Дисциплина за 7 дней: <b>{disc}/100</b>"]
+
+    if config.ai_enabled and report and not report["day_off"]:
+        try:
+            tips = await ai.parent_tips({
+                "child": student["name"], "lessons": "\n".join(lines[:40]),
+                "quiz_errors": q_errors, "homework_errors": hw_errors, "warnings": warnings,
+            })
+            if tips:
+                lines += ["", "💡 <b>Советы</b>"] + [f"• {h(t)}" for t in tips]
+        except Exception:
+            log.exception("Не удалось получить советы ИИ")
 
     has_media = bool(voice_lesson) or bool(rev["voices"]) or any(
         (r["photo_ids"] or r["voice_ids"]) and r["done_at"] and r["done_at"].astimezone(config.tz).date() == d
@@ -193,6 +238,9 @@ async def build_weekly(student, end: date) -> str:
         return {r["subject"]: round(float(r["avg"]), 1) for r in rows}
 
     cur, prev = await subj_avg(start, end), await subj_avg(p_start, p_end)
+    ai_subj = {r["subject"]: r["avg"] for r in await db.pool.fetch(
+        """SELECT l.subject, round(avg(q.score)) AS avg FROM quiz_answers q JOIN lessons l ON l.id = q.lesson_id
+           WHERE q.student_id = $1 AND q.created_at::date BETWEEN $2 AND $3 GROUP BY l.subject""", sid, start, end)}
     topics_n = await db.pool.fetchval(
         "SELECT count(*) FROM lessons WHERE student_id = $1 AND lesson_date BETWEEN $2 AND $3 AND NOT cancelled",
         sid, start, end,
@@ -228,7 +276,8 @@ async def build_weekly(student, end: date) -> str:
             if s in prev:
                 diff = round(v - prev[s], 1)
                 arrow = f" ({'↑' if diff > 0 else '↓' if diff < 0 else '='}{abs(diff) if diff else ''})"
-            lines.append(f"• {h(s)}: {v}{arrow}" + (" ⚠️" if v < 3.5 else ""))
+            ai_part = f" · ИИ {ai_subj[s]}/100" if s in ai_subj else ""
+            lines.append(f"• {h(s)}: {v}{arrow}{ai_part}" + (" ⚠️" if v < 3.5 or ai_subj.get(s, 100) < 60 else ""))
 
     weak = [s for s, v in cur.items() if v < 3.5]
     if weak:

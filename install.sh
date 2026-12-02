@@ -39,6 +39,17 @@ if [ ! -f .env ]; then
   chmod 600 .env
 fi
 
+# ИИ-учитель: спрашиваем ключ OpenAI, если его ещё нет
+if ! grep -q '^OPENAI_API_KEY=.\+' .env; then
+  say "ИИ-учитель (необязательно)"
+  read -rp "Вставьте ключ OpenAI (начинается с sk-) или просто нажмите Enter, чтобы пропустить: " OPENAI_KEY < /dev/tty || true
+  if [ -n "${OPENAI_KEY:-}" ]; then
+    sed -i '/^OPENAI_API_KEY=/d' .env
+    echo "OPENAI_API_KEY=${OPENAI_KEY}" >> .env
+    echo "Ключ сохранён — ИИ-учитель включён."
+  fi
+fi
+
 say "Запускаю бота…"
 docker compose up -d --build
 

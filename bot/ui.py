@@ -1,5 +1,6 @@
 """Кнопки, клавиатуры и общие утилиты."""
 from datetime import date, datetime
+from io import BytesIO
 
 from aiogram import Bot
 from aiogram.types import (InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, Message,
@@ -15,6 +16,8 @@ S_DONE = "✅ Tayyor"
 S_CANCEL = "❌ Bekor qilish"
 S_NO_LESSON = "🚫 Dars bo'lmadi"
 S_SKIP = "⏭ O'tkazib yuborish"
+S_TUTOR = "🙋 Tushunmadim"
+S_STOP = "❌ Tugatish"
 
 # --- родитель (русский) ---
 P_TODAY = "📊 Отчёт за сегодня"
@@ -31,12 +34,13 @@ def _kb(rows: list[list[str]]) -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text=t) for t in r] for r in rows], resize_keyboard=True)
 
 
-student_kb = _kb([[S_REPORT], [S_HOMEWORK, S_REVIEW]])
+student_kb = _kb([[S_REPORT], [S_HOMEWORK, S_REVIEW]] + ([[S_TUTOR]] if config.ai_enabled else []))
 parent_kb = _kb([[P_TODAY, P_WEEK], [P_TIMETABLE], [P_ADD, P_KIDS]])
 cancel_kb = _kb([[S_CANCEL]])
 topic_kb = _kb([[S_NO_LESSON], [S_CANCEL]])
 collect_kb = _kb([[S_DONE], [S_CANCEL]])
 skip_kb = _kb([[S_SKIP]])
+stop_kb = _kb([[S_STOP]])
 
 
 def inline(rows: list[list[tuple[str, str]]]) -> InlineKeyboardMarkup:
@@ -51,6 +55,12 @@ def rating_kb(prefix: str) -> InlineKeyboardMarkup:
 
 def today() -> date:
     return datetime.now(config.tz).date()
+
+
+async def download(bot: Bot, file_id: str) -> bytes:
+    buf = BytesIO()
+    await bot.download(file_id, destination=buf)
+    return buf.getvalue()
 
 
 def parse_subjects(text: str) -> list[str]:

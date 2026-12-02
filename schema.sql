@@ -100,3 +100,24 @@ CREATE TABLE IF NOT EXISTS alerts_log (
     sent_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (student_id, kind, key)
 );
+
+-- ===== ИИ-учитель (используется, если указан OPENAI_API_KEY) =====
+ALTER TABLE homework ADD COLUMN IF NOT EXISTS ai_score INT;
+ALTER TABLE homework ADD COLUMN IF NOT EXISTS ai_result JSONB;
+ALTER TABLE homework ADD COLUMN IF NOT EXISTS explain_score INT;
+ALTER TABLE daily_reports ADD COLUMN IF NOT EXISTS voice_score INT;
+ALTER TABLE daily_reports ADD COLUMN IF NOT EXISTS voice_feedback TEXT;
+
+-- Ответы на вопросы ИИ по темам дня
+CREATE TABLE IF NOT EXISTS quiz_answers (
+    id          BIGSERIAL PRIMARY KEY,
+    student_id  BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    lesson_id   BIGINT REFERENCES lessons(id) ON DELETE CASCADE,
+    question    TEXT NOT NULL,
+    answer      TEXT,
+    score       INT NOT NULL,
+    feedback    TEXT,
+    error_ru    TEXT,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS quiz_answers_student_time ON quiz_answers (student_id, created_at);
