@@ -97,7 +97,7 @@ async def register_student(tg_id: int, name: str, grade: int, code: str):
         # второй родитель (у кого есть общий ребёнок с пригласившим) тоже видит нового ребёнка
         await conn.execute(
             """INSERT INTO parent_student (parent_id, student_id)
-               SELECT DISTINCT ps2.parent_id, $2 FROM parent_student ps1
+               SELECT DISTINCT ps2.parent_id, $2::bigint FROM parent_student ps1
                JOIN parent_student ps2 ON ps2.student_id = ps1.student_id
                WHERE ps1.parent_id = $1
                ON CONFLICT DO NOTHING""",
@@ -126,7 +126,7 @@ async def join_as_parent(tg_id: int, name: str, code: str):
             )
         await conn.execute(
             """INSERT INTO parent_student (parent_id, student_id)
-               SELECT $1, student_id FROM parent_student WHERE parent_id = $2
+               SELECT $1::bigint, student_id FROM parent_student WHERE parent_id = $2
                ON CONFLICT DO NOTHING""",
             user["id"], inviter_id,
         )
