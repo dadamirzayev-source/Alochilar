@@ -45,11 +45,25 @@ async def parent_alerts(bot: Bot) -> None:
                 await _send(bot, tg, text)
 
 
+async def _had_activity(student_id: int, d) -> bool:
+    """Делал ли ребёнок что-то в этот день: отчёт, сдача домашки, повторение."""
+    return bool(await db.pool.fetchval(
+        """SELECT EXISTS (SELECT 1 FROM daily_reports WHERE student_id = $1 AND report_date = $2)
+               OR EXISTS (SELECT 1 FROM homework WHERE student_id = $1 AND done_at::date = $2)
+               OR EXISTS (SELECT 1 FROM review_log WHERE student_id = $1 AND created_at::date = $2)""",
+        student_id, d,
+    ))
+
+
 async def daily_reports(bot: Bot) -> None:
     d = today()
+    school_day = d.isoweekday() in config.school_days
     for s in await db.all_students():
         parents = await db.parent_tg_ids(s["id"])
         if not parents:
+            continue
+        # в выходной отчёт приходит, только если ребёнок сам что-то делал
+        if not school_day and not await _had_activity(s["id"], d):
             continue
         try:
             alerts = await reports.smart_alerts(s, d)
