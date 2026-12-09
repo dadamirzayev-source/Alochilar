@@ -14,7 +14,14 @@ import sqlite3
 
 from dotenv import load_dotenv
 from openai import AsyncOpenAI
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    KeyboardButtonRequestUsers,
+    ReplyKeyboardMarkup,
+    Update,
+)
 from telegram.constants import ChatAction, ParseMode
 from telegram.ext import (
     Application,
@@ -118,6 +125,7 @@ def get_user(uid: int) -> sqlite3.Row:
 
 
 def set_user(uid: int, **kw):
+    get_user(uid)  # создаём запись, если её ещё нет
     for k, v in kw.items():
         db.execute(f"UPDATE users SET {k}=? WHERE user_id=?", (v, uid))
     db.commit()
@@ -164,12 +172,16 @@ db.execute("CREATE TABLE IF NOT EXISTS allowed_users (user_id INTEGER PRIMARY KE
 if "is_owner" not in [r[1] for r in db.execute("PRAGMA table_info(allowed_users)")]:
     db.execute("ALTER TABLE allowed_users ADD COLUMN is_owner INTEGER DEFAULT 0")
     db.execute("UPDATE allowed_users SET is_owner=1 WHERE rowid=(SELECT MIN(rowid) FROM allowed_users)")
+if "name" not in [r[1] for r in db.execute("PRAGMA table_info(allowed_users)")]:
+    db.execute("ALTER TABLE allowed_users ADD COLUMN name TEXT DEFAULT ''")
 db.commit()
 
 
 def is_owner(uid: int) -> bool:
     if uid in ADMINS:
         return True
+    if ADMINS:  # если админ задан в .env — управляет только он
+        return False
     return bool(db.execute("SELECT 1 FROM allowed_users WHERE user_id=? AND is_owner=1", (uid,)).fetchone())
 
 
@@ -179,8 +191,8 @@ async def allowed(update: Update) -> bool:
         return True
     if db.execute("SELECT 1 FROM allowed_users WHERE user_id=?", (uid,)).fetchone():
         return True
-    # Если в .env никого не указали — первый написавший становится владельцем бота
-    if not ALLOWED and not db.execute("SELECT 1 FROM allowed_users").fetchone():
+    # Если админ не задан — первый написавший становится владельцем бота
+    if not ALLOWED and not ADMINS and not db.execute("SELECT 1 FROM allowed_users").fetchone():
         db.execute("INSERT INTO allowed_users (user_id, is_owner) VALUES (?, 1)", (uid,))
         db.commit()
         log.info("Владелец бота: %s", uid)
@@ -370,10 +382,7 @@ HELP = (
     "/model — выбрать модель\n"
     "/status — лимиты и настройки\n"
     "/myid — мой Telegram ID\n\n"
-    "<b>Для владельца</b>\n"
-    "/add ID — дать доступ\n"
-    "/remove ID — убрать доступ\n"
-    "/users — кто имеет доступ"
+    "Кнопки меню внизу экрана 👇"
 )
 
 
@@ -381,7 +390,8 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not await allowed(update):
         return
     get_user(update.effective_user.id)
-    await update.message.reply_text(HELP, parse_mode=ParseMode.HTML)
+    await update.message.reply_text(HELP, parse_mode=ParseMode.HTML,
+                                    reply_markup=main_menu(update.effective_user.id))
 
 
 async def cmd_status(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -517,6 +527,87 @@ async def cmd_cancel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("Отменено.")
 
 
+# ---------------------------------------------------------------- меню и клиенты
+BTN_NEW, BTN_PROJECTS, BTN_MODEL, BTN_STATUS = "🆕 Новый чат", "📁 Проекты", "🧠 Модель", "📊 Лимиты"
+BTN_CLIENTS, BTN_ADD = "👥 Клиенты", "➕ Добавить клиента"
+BTN_CANCEL = "❌ Отмена"
+
+
+def main_menu(uid: int) -> ReplyKeyboardMarkup:
+    rows = [[BTN_NEW, BTN_PROJECTS], [BTN_MODEL, BTN_STATUS]]
+    if is_owner(uid):
+        rows.append([BTN_CLIENTS, BTN_ADD])
+    return ReplyKeyboardMarkup(rows, resize_keyboard=True, is_persistent=True)
+
+
+def client_name(user) -> str:
+    parts = [getattr(user, "first_name", None), getattr(user, "last_name", None)]
+    name = " ".join(p for p in parts if p)
+    if getattr(user, "username", None):
+        name += f" (@{user.username})"
+    return name.strip()
+
+
+async def add_clients(update: Update, ctx: ContextTypes.DEFAULT_TYPE, people: list[tuple[int, str]]):
+    uid = update.effective_user.id
+    for cid, name in people:
+        db.execute("INSERT OR IGNORE INTO allowed_users (user_id, is_owner, name) VALUES (?, 0, ?)", (cid, name))
+        if name:
+            db.execute("UPDATE allowed_users SET name=? WHERE user_id=?", (name, cid))
+    db.commit()
+    set_user(uid, awaiting=None)
+    names = ", ".join(f"{n or 'без имени'} ({c})" for c, n in people)
+    await update.effective_message.reply_text(f"✅ Доступ открыт: {names}", reply_markup=main_menu(uid))
+    for cid, _ in people:
+        try:
+            await ctx.bot.send_message(cid, "✅ Вам открыли доступ к AI-боту! Напишите /start")
+        except Exception:
+            pass  # человек ещё не писал боту — увидит доступ, когда напишет /start
+
+
+async def show_clients(update: Update):
+    rows = db.execute("SELECT user_id, name FROM allowed_users WHERE is_owner=0 ORDER BY rowid").fetchall()
+    if not rows:
+        await update.effective_message.reply_text(
+            f"Клиентов пока нет. Нажмите «{BTN_ADD}».", reply_markup=main_menu(update.effective_user.id))
+        return
+    lines, kb = ["👥 <b>Клиенты</b> (сегодня: сообщений / картинок)\n"], []
+    for r in rows:
+        us = db.execute("SELECT messages, images FROM usage WHERE user_id=? AND day=?",
+                        (r["user_id"], today())).fetchone()
+        m, i = (us["messages"], us["images"]) if us else (0, 0)
+        name = html.escape(r["name"] or "без имени")
+        lines.append(f"👤 {name} · <code>{r['user_id']}</code> · 💬{m} 🖼{i}")
+        kb.append([InlineKeyboardButton(f"❌ Убрать {r['name'] or r['user_id']}"[:60],
+                                        callback_data=f"rmclient:{r['user_id']}")])
+    await update.effective_message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML,
+                                              reply_markup=InlineKeyboardMarkup(kb))
+
+
+async def start_add_client(update: Update):
+    uid = update.effective_user.id
+    set_user(uid, awaiting="add_client")
+    kb = ReplyKeyboardMarkup(
+        [[KeyboardButton("📇 Выбрать из контактов", request_users=KeyboardButtonRequestUsers(
+            request_id=1, user_is_bot=False, max_quantity=10, request_name=True, request_username=True))],
+         [BTN_CANCEL]],
+        resize_keyboard=True, one_time_keyboard=True)
+    await update.effective_message.reply_text(
+        "Как добавить клиента:\n\n"
+        "📇 Нажмите «Выбрать из контактов» и выберите человека\n"
+        "— или —\n"
+        "🔢 Пришлите его ID цифрами (человек узнает ID, написав боту /myid).\n"
+        "Можно сразу ID и имя: <code>123456789 Син</code>",
+        parse_mode=ParseMode.HTML, reply_markup=kb)
+
+
+async def on_users_shared(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not await allowed(update) or not is_owner(update.effective_user.id):
+        return
+    people = [(u.user_id, client_name(u)) for u in update.message.users_shared.users]
+    await add_clients(update, ctx, people)
+
+
 async def cmd_myid(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"Ваш Telegram ID: {update.effective_user.id}")
 
@@ -525,51 +616,19 @@ async def cmd_add(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not await allowed(update):
         return
     if not is_owner(update.effective_user.id):
-        await update.message.reply_text("Добавлять людей может только владелец бота.")
+        await update.message.reply_text("Добавлять клиентов может только админ.")
         return
-    ids = [a for a in ctx.args if a.lstrip("-").isdigit()]
-    if not ids:
-        await update.message.reply_text(
-            "Использование: /add 123456789\n"
-            "ID человек узнает, если напишет боту /start или /myid.")
-        return
-    for i in ids:
-        db.execute("INSERT OR IGNORE INTO allowed_users (user_id, is_owner) VALUES (?, 0)", (int(i),))
-    db.commit()
-    await update.message.reply_text(f"✅ Добавлено: {', '.join(ids)}. Теперь они могут пользоваться ботом.")
-    for i in ids:
-        try:
-            await ctx.bot.send_message(int(i), "✅ Вам открыли доступ к боту! Напишите /start")
-        except Exception:
-            pass
-
-
-async def cmd_remove(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not await allowed(update):
-        return
-    if not is_owner(update.effective_user.id):
-        await update.message.reply_text("Удалять людей может только владелец бота.")
-        return
-    ids = [a for a in ctx.args if a.lstrip("-").isdigit()]
-    if not ids:
-        await update.message.reply_text("Использование: /remove 123456789")
-        return
-    for i in ids:
-        db.execute("DELETE FROM allowed_users WHERE user_id=? AND is_owner=0", (int(i),))
-    db.commit()
-    await update.message.reply_text(f"🚫 Доступ закрыт: {', '.join(ids)}")
+    if ctx.args and ctx.args[0].isdigit():
+        await add_clients(update, ctx, [(int(ctx.args[0]), " ".join(ctx.args[1:]))])
+    else:
+        await start_add_client(update)
 
 
 async def cmd_users(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not await allowed(update):
         return
-    if not is_owner(update.effective_user.id):
-        await update.message.reply_text("Список видит только владелец бота.")
-        return
-    rows = db.execute("SELECT user_id, is_owner FROM allowed_users ORDER BY is_owner DESC, rowid").fetchall()
-    lines = [f"{'👑' if r['is_owner'] else '👤'} {r['user_id']}" for r in rows]
-    lines += [f"⚙️ {i} (из .env)" for i in sorted(ALLOWED | ADMINS)]
-    await update.message.reply_text("Кто может пользоваться ботом:\n" + ("\n".join(lines) or "никого"))
+    if is_owner(update.effective_user.id):
+        await show_clients(update)
 
 
 async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -612,6 +671,11 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         db.commit()
         set_user(uid, awaiting=None)
         await q.edit_message_text("🧹 Инструкции очищены.")
+    elif data.startswith("rmclient:") and is_owner(uid):
+        cid = int(data[9:])
+        db.execute("DELETE FROM allowed_users WHERE user_id=? AND is_owner=0", (cid,))
+        db.commit()
+        await q.edit_message_text(f"🚫 Доступ закрыт для {cid}.")
     elif data == "noop":
         await q.edit_message_text("Отменено.")
 
@@ -636,7 +700,32 @@ async def handle_text_input(update: Update, text: str, prefix: str = ""):
 async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not await allowed(update):
         return
-    await handle_text_input(update, update.message.text)
+    t = update.message.text.strip()
+    uid = update.effective_user.id
+    if t == BTN_CANCEL:
+        set_user(uid, awaiting=None)
+        await update.message.reply_text("Отменено.", reply_markup=main_menu(uid))
+        return
+    if t == BTN_NEW:
+        return await cmd_new(update, ctx)
+    if t == BTN_PROJECTS:
+        return await cmd_projects(update, ctx)
+    if t == BTN_MODEL:
+        return await cmd_model(update, ctx)
+    if t == BTN_STATUS:
+        return await cmd_status(update, ctx)
+    if is_owner(uid):
+        if t == BTN_CLIENTS:
+            return await show_clients(update)
+        if t == BTN_ADD:
+            return await start_add_client(update)
+        if get_user(uid)["awaiting"] == "add_client":
+            m = re.match(r"^(\d{5,15})\s*(.*)$", t)
+            if m:
+                return await add_clients(update, ctx, [(int(m.group(1)), m.group(2).strip())])
+            await update.message.reply_text("Пришлите ID цифрами (например 123456789) или нажмите «❌ Отмена».")
+            return
+    await handle_text_input(update, t)
 
 
 async def on_voice(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -746,7 +835,8 @@ def main():
     app.add_handler(CommandHandler("cancel", cmd_cancel))
     app.add_handler(CommandHandler("myid", cmd_myid))
     app.add_handler(CommandHandler("add", cmd_add))
-    app.add_handler(CommandHandler("remove", cmd_remove))
+    app.add_handler(CommandHandler("clients", cmd_users))
+    app.add_handler(MessageHandler(filters.StatusUpdate.USERS_SHARED, on_users_shared))
     app.add_handler(CommandHandler("users", cmd_users))
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO | filters.VIDEO_NOTE, on_voice))

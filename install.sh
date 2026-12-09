@@ -22,6 +22,16 @@ if ! grep -qs "^TELEGRAM_TOKEN=..*" .env || ! grep -qs "^OPENAI_API_KEY=..*" .en
   chmod 600 .env
 fi
 
+# Админ: bash i.sh 123456789
+if [[ "$1" =~ ^[0-9]+$ ]]; then
+  if grep -q "^ADMIN_IDS=" .env; then
+    sed -i "s/^ADMIN_IDS=.*/ADMIN_IDS=$1/" .env
+  else
+    echo "ADMIN_IDS=$1" >> .env
+  fi
+  echo "👑 Админ: $1"
+fi
+
 cat > /etc/systemd/system/sinbot.service <<'EOF'
 [Unit]
 Description=Sin Telegram bot
@@ -42,7 +52,7 @@ sleep 4
 echo
 if systemctl is-active --quiet sinbot; then
   echo "✅ ГОТОВО! Бот работает."
-  echo "Пусть Син ПЕРВЫМ напишет новому боту /start — он станет его владельцем."
+  echo "Напишите боту /start — внизу появится меню с вкладкой «Клиенты»."
 else
   echo "❌ Бот не запустился. Ошибка:"
   journalctl -u sinbot -n 15 --no-pager
