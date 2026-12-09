@@ -7,7 +7,7 @@ DIR=/root/sin_bot
 echo "=== Установка бота ==="
 apt-get update -qq && apt-get install -y -qq python3-venv curl >/dev/null
 mkdir -p "$DIR" && cd "$DIR"
-for f in bot.py requirements.txt .env.example README.md; do
+for f in bot.py strings.py requirements.txt .env.example README.md; do
   curl -fsSL "$REPO/$f" -o "$f"
 done
 python3 -m venv venv
