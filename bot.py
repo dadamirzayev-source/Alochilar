@@ -161,7 +161,16 @@ def over_limit(uid: int, field: str) -> bool:
 
 # ---------------------------------------------------------------- доступ
 db.execute("CREATE TABLE IF NOT EXISTS allowed_users (user_id INTEGER PRIMARY KEY)")
+if "is_owner" not in [r[1] for r in db.execute("PRAGMA table_info(allowed_users)")]:
+    db.execute("ALTER TABLE allowed_users ADD COLUMN is_owner INTEGER DEFAULT 0")
+    db.execute("UPDATE allowed_users SET is_owner=1 WHERE rowid=(SELECT MIN(rowid) FROM allowed_users)")
 db.commit()
+
+
+def is_owner(uid: int) -> bool:
+    if uid in ADMINS:
+        return True
+    return bool(db.execute("SELECT 1 FROM allowed_users WHERE user_id=? AND is_owner=1", (uid,)).fetchone())
 
 
 async def allowed(update: Update) -> bool:
@@ -172,7 +181,7 @@ async def allowed(update: Update) -> bool:
         return True
     # Если в .env никого не указали — первый написавший становится владельцем бота
     if not ALLOWED and not db.execute("SELECT 1 FROM allowed_users").fetchone():
-        db.execute("INSERT INTO allowed_users (user_id) VALUES (?)", (uid,))
+        db.execute("INSERT INTO allowed_users (user_id, is_owner) VALUES (?, 1)", (uid,))
         db.commit()
         log.info("Владелец бота: %s", uid)
         return True
@@ -180,7 +189,7 @@ async def allowed(update: Update) -> bool:
     if msg:
         await msg.reply_text(
             f"⛔ Доступ закрыт.\nВаш Telegram ID: {uid}\n"
-            "Попросите владельца бота добавить этот ID."
+            "Отправьте этот ID владельцу бота — он добавит вас командой /add."
         )
     return False
 
@@ -359,7 +368,12 @@ HELP = (
     "/prompt — инструкции проекта\n"
     "/files — файлы проекта\n"
     "/model — выбрать модель\n"
-    "/status — лимиты и настройки"
+    "/status — лимиты и настройки\n"
+    "/myid — мой Telegram ID\n\n"
+    "<b>Для владельца</b>\n"
+    "/add ID — дать доступ\n"
+    "/remove ID — убрать доступ\n"
+    "/users — кто имеет доступ"
 )
 
 
@@ -501,6 +515,61 @@ async def cmd_cancel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     set_user(update.effective_user.id, awaiting=None)
     await update.message.reply_text("Отменено.")
+
+
+async def cmd_myid(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(f"Ваш Telegram ID: {update.effective_user.id}")
+
+
+async def cmd_add(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not await allowed(update):
+        return
+    if not is_owner(update.effective_user.id):
+        await update.message.reply_text("Добавлять людей может только владелец бота.")
+        return
+    ids = [a for a in ctx.args if a.lstrip("-").isdigit()]
+    if not ids:
+        await update.message.reply_text(
+            "Использование: /add 123456789\n"
+            "ID человек узнает, если напишет боту /start или /myid.")
+        return
+    for i in ids:
+        db.execute("INSERT OR IGNORE INTO allowed_users (user_id, is_owner) VALUES (?, 0)", (int(i),))
+    db.commit()
+    await update.message.reply_text(f"✅ Добавлено: {', '.join(ids)}. Теперь они могут пользоваться ботом.")
+    for i in ids:
+        try:
+            await ctx.bot.send_message(int(i), "✅ Вам открыли доступ к боту! Напишите /start")
+        except Exception:
+            pass
+
+
+async def cmd_remove(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not await allowed(update):
+        return
+    if not is_owner(update.effective_user.id):
+        await update.message.reply_text("Удалять людей может только владелец бота.")
+        return
+    ids = [a for a in ctx.args if a.lstrip("-").isdigit()]
+    if not ids:
+        await update.message.reply_text("Использование: /remove 123456789")
+        return
+    for i in ids:
+        db.execute("DELETE FROM allowed_users WHERE user_id=? AND is_owner=0", (int(i),))
+    db.commit()
+    await update.message.reply_text(f"🚫 Доступ закрыт: {', '.join(ids)}")
+
+
+async def cmd_users(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not await allowed(update):
+        return
+    if not is_owner(update.effective_user.id):
+        await update.message.reply_text("Список видит только владелец бота.")
+        return
+    rows = db.execute("SELECT user_id, is_owner FROM allowed_users ORDER BY is_owner DESC, rowid").fetchall()
+    lines = [f"{'👑' if r['is_owner'] else '👤'} {r['user_id']}" for r in rows]
+    lines += [f"⚙️ {i} (из .env)" for i in sorted(ALLOWED | ADMINS)]
+    await update.message.reply_text("Кто может пользоваться ботом:\n" + ("\n".join(lines) or "никого"))
 
 
 async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -675,6 +744,10 @@ def main():
     app.add_handler(CommandHandler("files", cmd_files))
     app.add_handler(CommandHandler("model", cmd_model))
     app.add_handler(CommandHandler("cancel", cmd_cancel))
+    app.add_handler(CommandHandler("myid", cmd_myid))
+    app.add_handler(CommandHandler("add", cmd_add))
+    app.add_handler(CommandHandler("remove", cmd_remove))
+    app.add_handler(CommandHandler("users", cmd_users))
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO | filters.VIDEO_NOTE, on_voice))
     app.add_handler(MessageHandler(filters.PHOTO, on_photo))
