@@ -29,6 +29,7 @@ T = {
                "Use the menu buttons below 👇"),
     },
     # --- кнопки меню
+    "btn_english": {"uz": "🇬🇧 Ingliz tili (bolalar uchun)", "ru": "🇬🇧 Английский для детей", "en": "🇬🇧 English for kids"},
     "btn_new": {"uz": "🆕 Yangi chat", "ru": "🆕 Новый чат", "en": "🆕 New chat"},
     "btn_projects": {"uz": "📁 Loyihalar", "ru": "📁 Проекты", "en": "📁 Projects"},
     "btn_prompt": {"uz": "📝 Ko'rsatmalar", "ru": "📝 Инструкции", "en": "📝 Instructions"},
@@ -208,7 +209,7 @@ MODEL_DESC = {
 
 # Тексты кнопок меню → действие (на всех языках)
 MENU_ACTIONS = {}
-for _key in ("btn_new", "btn_projects", "btn_prompt", "btn_files", "btn_model", "btn_status", "btn_lang",
+for _key in ("btn_english", "btn_new", "btn_projects", "btn_prompt", "btn_files", "btn_model", "btn_status", "btn_lang",
              "btn_clients", "btn_add", "btn_cancel", "btn_voice_on", "btn_voice_off"):
     for _txt in T[_key].values():
         MENU_ACTIONS[_txt] = _key

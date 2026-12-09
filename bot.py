@@ -33,6 +33,7 @@ from telegram.ext import (
     filters,
 )
 
+import english
 from strings import LANG_NAMES_FOR_AI, LANGS, MENU_ACTIONS, MODEL_DESC, T
 
 load_dotenv()
@@ -91,6 +92,7 @@ IMAGE_TOOL = {
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("bot")
 oai = AsyncOpenAI(api_key=OPENAI_API_KEY)
+english.init(oai, ADMINS, lambda uid: lang_of(uid))
 
 # ---------------------------------------------------------------- база данных
 db = sqlite3.connect(DB_PATH, check_same_thread=False)
@@ -126,6 +128,7 @@ if _add_column("allowed_users", "is_owner", "INTEGER DEFAULT 0"):
 _add_column("allowed_users", "name", "TEXT DEFAULT ''")
 _add_column("users", "lang", "TEXT")
 _add_column("users", "voice_mode", "INTEGER DEFAULT 0")
+_add_column("users", "section", "TEXT DEFAULT 'ai'")
 _add_column("usage", "voices", "INTEGER DEFAULT 0")
 db.execute("CREATE TABLE IF NOT EXISTS tts_cache (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, text TEXT)")
 db.commit()
@@ -229,7 +232,8 @@ async def allowed(update: Update) -> bool:
 def main_menu(uid: int) -> ReplyKeyboardMarkup:
     b = lambda k: tr(uid, k)  # noqa: E731
     voice_btn = b("btn_voice_on") if get_user(uid)["voice_mode"] else b("btn_voice_off")
-    rows = [[b("btn_new"), b("btn_projects")],
+    rows = [[b("btn_english")],
+            [b("btn_new"), b("btn_projects")],
             [b("btn_prompt"), b("btn_files")],
             [voice_btn, b("btn_model")],
             [b("btn_status"), b("btn_lang")]]
@@ -461,6 +465,7 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not get_user(uid)["lang"]:
         await ask_language(update)
         return
+    set_user(uid, section="ai")
     await update.effective_message.reply_text(tr(uid, "help"), parse_mode=ParseMode.HTML,
                                               reply_markup=main_menu(uid))
 
@@ -656,8 +661,10 @@ async def show_clients(update: Update):
                         (r["user_id"], today())).fetchone()
         m, i = (us["messages"], us["images"]) if us else (0, 0)
         name = html.escape(r["name"] or tr(uid, "no_name"))
-        lines.append(f"👤 {name} · <code>{r['user_id']}</code> · 💬{m} 🖼{i}")
-        kb.append([InlineKeyboardButton(tr(uid, "client_remove_btn", n=r["name"] or r["user_id"])[:60],
+        lines.append(f"👤 {name} · <code>{r['user_id']}</code> · 💬{m} 🖼{i} · {english.progress_line(r['user_id'])}")
+        short = (r["name"] or str(r["user_id"]))[:20]
+        kb.append([InlineKeyboardButton(f"🇬🇧 {short}", callback_data=f"en:card:{r['user_id']}"),
+                   InlineKeyboardButton(tr(uid, "client_remove_btn", n=short)[:40],
                                         callback_data=f"rmclient:{r['user_id']}")])
     await update.effective_message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML,
                                               reply_markup=InlineKeyboardMarkup(kb))
@@ -712,6 +719,8 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     uid = q.from_user.id
     data = q.data
     await q.answer()
+    if data.startswith("en:"):
+        return await english.handle_callback(update, uid, data)
     if data.startswith("lang:"):
         code = data[5:]
         if code in LANGS:
@@ -801,7 +810,15 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await ask_language(update)
         return
     t = update.message.text.strip()
+    if get_user(uid)["section"] == "english":
+        if await english.handle_text(update, uid, t) == "back":
+            set_user(uid, section="ai")
+            await update.message.reply_text("👇", reply_markup=main_menu(uid))
+        return
     action = MENU_ACTIONS.get(t)
+    if action == "btn_english":
+        set_user(uid, section="english", awaiting=None)
+        return await english.enter(update, uid, update.effective_user.first_name)
     if action == "btn_cancel":
         return await cmd_cancel(update, ctx)
     if action == "btn_new":
@@ -844,6 +861,9 @@ async def on_voice(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     m = update.message
     media = m.voice or m.audio or m.video_note
     await update.effective_chat.send_action(ChatAction.TYPING)
+    if get_user(uid)["section"] == "english":
+        data = bytes(await (await media.get_file()).download_as_bytearray())
+        return await english.handle_voice(update, uid, data, "voice.ogg" if m.voice else "audio.mp4")
     try:
         data = bytes(await (await media.get_file()).download_as_bytearray())
         name = "voice.ogg" if m.voice else ("note.mp4" if m.video_note else (m.audio.file_name or "audio.mp3"))
