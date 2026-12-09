@@ -57,6 +57,9 @@ IMAGE_MODEL = os.getenv("IMAGE_MODEL", "gpt-image-2.6-flare")
 IMAGE_QUALITY = os.getenv("IMAGE_QUALITY", "medium").strip()
 IMAGE_SIZE = os.getenv("IMAGE_SIZE", "").strip()
 TRANSCRIBE_MODEL = os.getenv("TRANSCRIBE_MODEL", "gpt-transcribe")
+TTS_MODEL = os.getenv("TTS_MODEL", "gpt-4o-mini-tts")
+TTS_VOICE = os.getenv("TTS_VOICE", "coral")
+DAILY_VOICE_LIMIT = int(os.getenv("DAILY_VOICE_LIMIT", "50"))
 
 BASE_PROMPT = (
     "You are a helpful assistant in Telegram; the user is usually on a phone. "
@@ -122,6 +125,9 @@ if _add_column("allowed_users", "is_owner", "INTEGER DEFAULT 0"):
     db.execute("UPDATE allowed_users SET is_owner=1 WHERE rowid=(SELECT MIN(rowid) FROM allowed_users)")
 _add_column("allowed_users", "name", "TEXT DEFAULT ''")
 _add_column("users", "lang", "TEXT")
+_add_column("users", "voice_mode", "INTEGER DEFAULT 0")
+_add_column("usage", "voices", "INTEGER DEFAULT 0")
+db.execute("CREATE TABLE IF NOT EXISTS tts_cache (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, text TEXT)")
 db.commit()
 
 
@@ -187,7 +193,7 @@ def bump(uid: int, field: str):
 def over_limit(uid: int, field: str) -> bool:
     if uid in ADMINS:
         return False
-    limit = DAILY_IMAGE_LIMIT if field == "images" else DAILY_MESSAGE_LIMIT
+    limit = {"images": DAILY_IMAGE_LIMIT, "voices": DAILY_VOICE_LIMIT}.get(field, DAILY_MESSAGE_LIMIT)
     return usage(uid)[field] >= limit
 
 
@@ -222,9 +228,11 @@ async def allowed(update: Update) -> bool:
 # ---------------------------------------------------------------- меню
 def main_menu(uid: int) -> ReplyKeyboardMarkup:
     b = lambda k: tr(uid, k)  # noqa: E731
+    voice_btn = b("btn_voice_on") if get_user(uid)["voice_mode"] else b("btn_voice_off")
     rows = [[b("btn_new"), b("btn_projects")],
             [b("btn_prompt"), b("btn_files")],
-            [b("btn_model"), b("btn_status"), b("btn_lang")]]
+            [voice_btn, b("btn_model")],
+            [b("btn_status"), b("btn_lang")]]
     if is_owner(uid):
         rows.append([b("btn_clients"), b("btn_add")])
     return ReplyKeyboardMarkup(rows, resize_keyboard=True, is_persistent=True)
@@ -281,13 +289,57 @@ def split_text(text: str, limit: int = 3500) -> list[str]:
     return fixed
 
 
-async def send_long(update: Update, text: str):
+async def send_long(update: Update, text: str, last_markup=None):
     msg = update.effective_message
-    for chunk in split_text(text):
+    chunks = split_text(text)
+    for n, chunk in enumerate(chunks):
+        markup = last_markup if n == len(chunks) - 1 else None
         try:
-            await msg.reply_text(md_to_html(chunk), parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+            await msg.reply_text(md_to_html(chunk), parse_mode=ParseMode.HTML, disable_web_page_preview=True,
+                                 reply_markup=markup)
         except Exception:
-            await msg.reply_text(chunk, disable_web_page_preview=True)
+            await msg.reply_text(chunk, disable_web_page_preview=True, reply_markup=markup)
+
+
+# ---------------------------------------------------------------- озвучка
+def text_for_speech(text: str) -> str:
+    t = re.sub(r"```.*?```", " ", text, flags=re.S)          # код не читаем
+    t = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", t)          # ссылки → текст
+    t = re.sub(r"https?://\S+", "", t)
+    t = re.sub(r"[*_`#>|]", "", t)
+    t = re.sub(r"\s+\n", "\n", t).strip()
+    return t[:4000]
+
+
+async def send_voice_answer(update: Update, uid: int, text: str):
+    if over_limit(uid, "voices"):
+        await update.effective_message.reply_text(tr(uid, "limit_voice", n=DAILY_VOICE_LIMIT))
+        return
+    speech = text_for_speech(text)
+    if not speech:
+        return
+    await update.effective_chat.send_action(ChatAction.RECORD_VOICE)
+    try:
+        res = await oai.audio.speech.create(
+            model=TTS_MODEL, voice=TTS_VOICE, input=speech, response_format="opus",
+            instructions=f"Speak naturally and warmly in {LANG_NAMES_FOR_AI[lang_of(uid)]}, "
+                         "unless the text is clearly in another language.")
+        audio = res.read() if hasattr(res, "read") else res.content
+        if hasattr(audio, "__await__"):
+            audio = await audio
+    except Exception as e:
+        log.exception("TTS error")
+        await update.effective_message.reply_text(tr(uid, "tts_fail", e=e))
+        return
+    bump(uid, "voices")
+    await update.effective_message.reply_voice(io.BytesIO(audio))
+
+
+def listen_button(uid: int, text: str) -> InlineKeyboardMarkup:
+    cur = db.execute("INSERT INTO tts_cache (user_id, text) VALUES (?,?)", (uid, text[:8000]))
+    db.execute("DELETE FROM tts_cache WHERE user_id=? AND id < ?", (uid, cur.lastrowid - 200))  # храним последние 200
+    db.commit()
+    return InlineKeyboardMarkup([[InlineKeyboardButton(tr(uid, "btn_listen"), callback_data=f"tts:{cur.lastrowid}")]])
 
 
 # ---------------------------------------------------------------- OpenAI
@@ -356,7 +408,7 @@ async def make_image(update: Update, prompt: str, edit_photo: bool) -> str:
     return f"[image created, prompt: {prompt}]"
 
 
-async def ask_ai(update: Update, user_content: list[dict], history_text: str):
+async def ask_ai(update: Update, user_content: list[dict], history_text: str, voice_reply: bool = False):
     uid = update.effective_user.id
     if over_limit(uid, "messages"):
         await update.effective_message.reply_text(tr(uid, "limit_msgs"))
@@ -377,7 +429,10 @@ async def ask_ai(update: Update, user_content: list[dict], history_text: str):
     answer_parts = []
     text = (resp.output_text or "").strip()
     if text:
-        await send_long(update, text)
+        auto_voice = voice_reply or bool(get_user(uid)["voice_mode"])
+        await send_long(update, text, None if auto_voice else listen_button(uid, text))
+        if auto_voice:
+            await send_voice_answer(update, uid, text)
         answer_parts.append(text)
     for item in resp.output:
         if getattr(item, "type", "") == "function_call" and item.name == "generate_image":
@@ -433,7 +488,8 @@ async def cmd_status(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         uid, "status", project=p["name"], model=get_user(uid)["model"], files=nfiles,
         prompt=tr(uid, "yes") if p["prompt"] else tr(uid, "no"),
         img=us["images"], img_lim="∞" if uid in ADMINS else DAILY_IMAGE_LIMIT,
-        msg=us["messages"], msg_lim="∞" if uid in ADMINS else DAILY_MESSAGE_LIMIT))
+        msg=us["messages"], msg_lim="∞" if uid in ADMINS else DAILY_MESSAGE_LIMIT,
+        vo=us["voices"], vo_lim="∞" if uid in ADMINS else DAILY_VOICE_LIMIT))
 
 
 async def cmd_new(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -706,12 +762,22 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         db.execute("DELETE FROM allowed_users WHERE user_id=? AND is_owner=0", (cid,))
         db.commit()
         await q.edit_message_text(tr(uid, "client_removed", id=cid))
+    elif data.startswith("tts:"):
+        row = db.execute("SELECT text FROM tts_cache WHERE id=? AND user_id=?", (int(data[4:]), uid)).fetchone()
+        if not row:
+            await q.message.reply_text(tr(uid, "tts_expired"))
+            return
+        try:
+            await q.edit_message_reply_markup(None)  # убираем кнопку, чтобы не нажали дважды
+        except Exception:
+            pass
+        await send_voice_answer(update, uid, row["text"])
     elif data == "noop":
         await q.edit_message_text(tr(uid, "cancelled"))
 
 
 # ---------------------------------------------------------------- сообщения
-async def handle_text_input(update: Update, text: str, prefix: str = ""):
+async def handle_text_input(update: Update, text: str, prefix: str = "", voice_reply: bool = False):
     uid = update.effective_user.id
     u = get_user(uid)
     if u["awaiting"] == "project_name":
@@ -724,7 +790,7 @@ async def handle_text_input(update: Update, text: str, prefix: str = ""):
         set_user(uid, awaiting=None)
         await update.effective_message.reply_text(tr(uid, "prompt_saved", name=p["name"]))
         return
-    await ask_ai(update, [{"type": "input_text", "text": text}], prefix + text)
+    await ask_ai(update, [{"type": "input_text", "text": text}], prefix + text, voice_reply=voice_reply)
 
 
 async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -752,6 +818,11 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return await cmd_status(update, ctx)
     if action == "btn_lang":
         return await ask_language(update)
+    if action in ("btn_voice_on", "btn_voice_off"):
+        new = 0 if get_user(uid)["voice_mode"] else 1
+        set_user(uid, voice_mode=new)
+        return await update.message.reply_text(tr(uid, "voice_mode_on" if new else "voice_mode_off"),
+                                               reply_markup=main_menu(uid))
     if is_owner(uid):
         if action == "btn_clients":
             return await show_clients(update)
@@ -785,7 +856,7 @@ async def on_voice(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await m.reply_text(tr(uid, "voice_empty"))
         return
     await m.reply_text(f"🎤 <i>{html.escape(text)}</i>", parse_mode=ParseMode.HTML)
-    await handle_text_input(update, text, "[voice] ")
+    await handle_text_input(update, text, "[voice] ", voice_reply=True)
 
 
 async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):

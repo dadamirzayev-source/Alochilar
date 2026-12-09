@@ -144,11 +144,11 @@ T = {
     "model_set": {"uz": "🧠 Model: {m}", "ru": "🧠 Модель: {m}", "en": "🧠 Model: {m}"},
     "status": {
         "uz": ("📁 Loyiha: {project}\n🧠 Model: {model}\n📄 Fayllar: {files} · 📝 Ko'rsatmalar: {prompt}\n\n"
-               "Bugun:\n🖼 Rasmlar: {img} / {img_lim}\n💬 Xabarlar: {msg} / {msg_lim}"),
+               "Bugun:\n🖼 Rasmlar: {img} / {img_lim}\n💬 Xabarlar: {msg} / {msg_lim}\n🔊 Ovoz: {vo} / {vo_lim}"),
         "ru": ("📁 Проект: {project}\n🧠 Модель: {model}\n📄 Файлов: {files} · 📝 Инструкции: {prompt}\n\n"
-               "Сегодня:\n🖼 Картинок: {img} из {img_lim}\n💬 Сообщений: {msg} из {msg_lim}"),
+               "Сегодня:\n🖼 Картинок: {img} из {img_lim}\n💬 Сообщений: {msg} из {msg_lim}\n🔊 Озвучек: {vo} из {vo_lim}"),
         "en": ("📁 Project: {project}\n🧠 Model: {model}\n📄 Files: {files} · 📝 Instructions: {prompt}\n\n"
-               "Today:\n🖼 Images: {img} of {img_lim}\n💬 Messages: {msg} of {msg_lim}"),
+               "Today:\n🖼 Images: {img} of {img_lim}\n💬 Messages: {msg} of {msg_lim}\n🔊 Voice: {vo} of {vo_lim}"),
     },
     "yes": {"uz": "bor", "ru": "есть", "en": "yes"},
     "no": {"uz": "yo'q", "ru": "нет", "en": "no"},
@@ -179,6 +179,22 @@ T = {
                     "en": "Send the ID as digits (e.g. 123456789) or tap «❌ Cancel»."},
     "clients_added": {"uz": "✅ Kirish ochildi: {names}", "ru": "✅ Доступ открыт: {names}",
                       "en": "✅ Access granted: {names}"},
+    # --- озвучка
+    "btn_voice_on": {"uz": "🔊 Ovoz: yoq", "ru": "🔊 Голос: вкл", "en": "🔊 Voice: on"},
+    "btn_voice_off": {"uz": "🔇 Ovoz: o'chiq", "ru": "🔇 Голос: выкл", "en": "🔇 Voice: off"},
+    "voice_mode_on": {"uz": "🔊 Endi barcha javoblarni ovoz bilan ham yuboraman.",
+                      "ru": "🔊 Теперь буду присылать все ответы ещё и голосом.",
+                      "en": "🔊 I'll now send every answer as voice too."},
+    "voice_mode_off": {"uz": "🔇 Ovoz o'chirildi. Javob ostidagi 🔊 tugmasi bilan tinglash mumkin.",
+                       "ru": "🔇 Голос выключен. Послушать ответ можно кнопкой 🔊 под ним.",
+                       "en": "🔇 Voice off. You can still listen with the 🔊 button under an answer."},
+    "btn_listen": {"uz": "🔊 Tinglash", "ru": "🔊 Прослушать", "en": "🔊 Listen"},
+    "tts_fail": {"uz": "⚠️ Ovozga aylantirib bo'lmadi: {e}", "ru": "⚠️ Не удалось озвучить: {e}",
+                 "en": "⚠️ Couldn't voice it: {e}"},
+    "limit_voice": {"uz": "🔊 Bugungi ovoz limiti tugadi ({n}).", "ru": "🔊 На сегодня лимит озвучки исчерпан ({n}).",
+                    "en": "🔊 Today's voice limit is reached ({n})."},
+    "tts_expired": {"uz": "Bu javob endi mavjud emas.", "ru": "Этот ответ уже недоступен.",
+                    "en": "This answer is no longer available."},
 }
 
 MODEL_DESC = {
@@ -193,6 +209,6 @@ MODEL_DESC = {
 # Тексты кнопок меню → действие (на всех языках)
 MENU_ACTIONS = {}
 for _key in ("btn_new", "btn_projects", "btn_prompt", "btn_files", "btn_model", "btn_status", "btn_lang",
-             "btn_clients", "btn_add", "btn_cancel"):
+             "btn_clients", "btn_add", "btn_cancel", "btn_voice_on", "btn_voice_off"):
     for _txt in T[_key].values():
         MENU_ACTIONS[_txt] = _key
